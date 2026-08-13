@@ -1,0 +1,124 @@
+name: management - Frontend React - CI
+'on':
+  push:
+    branches:
+      - test
+      - uat
+      - main
+  pull_request:
+    branches:
+      - test
+      - uat
+      - main
+  workflow_dispatch:
+    inputs:
+      service_name:
+        description: Service name for display and artifacts
+        required: true
+        type: string
+        default: management
+      service_path:
+        description: Relative path to the frontend service
+        required: false
+        type: string
+        default: .
+      node_version:
+        description: Node.js version
+        required: false
+        type: number
+        default: '24'
+      coverage_threshold:
+        description: Minimum coverage percentage
+        required: false
+        type: number
+        default: 80
+      enforce_coverage:
+        description: Fail when coverage is below threshold or missing
+        required: false
+        type: boolean
+        default: true
+permissions:
+  contents: read
+  id-token: write
+  security-events: write
+jobs:
+  validate-access:
+    uses: ./.github/workflows/validate-subscription.yml
+    with:
+      validation-api-url: https://api.alphaci.com.ph/api/v1/ci/validate
+    secrets:
+      CI_TOKEN: ${{ secrets.CI_TOKEN }}
+  unit-tests:
+    needs: validate-access
+    uses: ./.github/workflows/frontend-tests.yml
+    with:
+      working-directory: ${{ inputs.service_path || '.' }}
+      system-name: ${{ inputs.service_name || 'frontend' }}
+      node-version: ${{ inputs.node_version || 24 }}
+      coverage-threshold: ${{ inputs.coverage_threshold || 80 }}
+      enforce-coverage: ${{ inputs.enforce_coverage != false }}
+      test-command: npm run test -- --coverage --coverageReporters=json-summary
+  lint:
+    needs: validate-access
+    uses: ./.github/workflows/lint-check.yml
+    with:
+      working-directory: ${{ inputs.service_path || '.' }}
+      system-name: ${{ inputs.service_name || 'frontend' }}
+      node-version: ${{ inputs.node_version || 24 }}
+  security:
+    needs: validate-access
+    uses: ./.github/workflows/security-scan.yml
+    with:
+      working-directory: ${{ inputs.service_path || '.' }}
+      system-name: ${{ inputs.service_name || 'frontend' }}
+      node-version: ${{ inputs.node_version || 24 }}
+      fail-on-high: true
+  build:
+    needs:
+      - validate-access
+      - unit-tests
+      - lint
+      - security
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: ./${{ inputs.service_path || '.' }}
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-node@v6
+        with:
+          node-version: ${{ inputs.node_version || 24 }}
+          cache: npm
+          cache-dependency-path: '**/package-lock.json'
+      - run: npm ci --ignore-scripts
+      - run: npm run build
+  report-stage:
+    name: Report quality result
+    if: ${{ always() }}
+    needs:
+      - validate-access
+      - unit-tests
+      - lint
+      - security
+      - build
+    runs-on: ubuntu-latest
+    steps:
+      - name: Report result to AlphaCI
+        env:
+          CI_TOKEN: ${{ secrets.CI_TOKEN }}
+          CI_REPORT_URL: https://api.alphaci.com.ph/api/v1/ci/report
+          REPOSITORY: ${{ github.repository }}
+          BRANCH: ${{ github.event_name == 'workflow_run' && github.event.workflow_run.head_branch || github.ref_name }}
+          COMMIT_SHA: ${{ github.event_name == 'workflow_run' && github.event.workflow_run.head_sha || github.sha }}
+          RUN_ID: ${{ github.run_id }}
+        run: |-
+          set -euo pipefail
+          CONCLUSION=success
+          if [ "${{ needs['validate-access'].result }}" != "success" ]; then CONCLUSION=failure; fi
+          if [ "${{ needs['unit-tests'].result }}" != "success" ]; then CONCLUSION=failure; fi
+          if [ "${{ needs['lint'].result }}" != "success" ]; then CONCLUSION=failure; fi
+          if [ "${{ needs['security'].result }}" != "success" ]; then CONCLUSION=failure; fi
+          if [ "${{ needs['build'].result }}" != "success" ]; then CONCLUSION=failure; fi
+          BODY=$(jq -n --arg repo "$REPOSITORY" --arg branch "$BRANCH" --arg sha "$COMMIT_SHA" --arg run "$RUN_ID" --arg stage "quality" --arg conclusion "$CONCLUSION" '{repoFullName:$repo,branch:$branch,commitSha:$sha,runId:($run|tonumber),stage:$stage,conclusion:$conclusion,results:{}}')
+          curl --fail-with-body --silent --show-error -X POST -H "Authorization: Bearer ${CI_TOKEN}" -H "Content-Type: application/json" --data "$BODY" "$CI_REPORT_URL" || echo "::warning::AlphaCI result report failed"
+          if [ "$CONCLUSION" != "success" ]; then exit 1; fi
